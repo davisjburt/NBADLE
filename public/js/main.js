@@ -1684,8 +1684,34 @@ function setupOnscreenKeyboard() {
     { passive: true },
   );
 
-  function flash(el) {
+  // A light tap under the finger, like a native keyboard. Android has the
+  // Vibration API; iOS Safari doesn't, but toggling a native switch checkbox
+  // (iOS 18+) plays the system selection haptic, so a hidden one stands in.
+  // Both only work inside the touch handler that triggered them.
+  let hapticSwitch = null;
+  function hapticTap() {
+    if (typeof navigator.vibrate === "function") {
+      navigator.vibrate(8);
+      return;
+    }
+    if (!hapticSwitch) {
+      hapticSwitch = document.createElement("label");
+      hapticSwitch.setAttribute("aria-hidden", "true");
+      hapticSwitch.style.cssText =
+        "position:fixed;left:-9999px;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.setAttribute("switch", "");
+      box.tabIndex = -1;
+      hapticSwitch.append(box);
+      document.body.append(hapticSwitch);
+    }
+    hapticSwitch.click();
+  }
+
+  function flash(el, haptic = true) {
     if (!el) return;
+    if (haptic) hapticTap();
     el.classList.add("osk-key--pressed");
     setTimeout(() => el.classList.remove("osk-key--pressed"), 100);
   }
@@ -1711,11 +1737,12 @@ function setupOnscreenKeyboard() {
 
   let bsTimer = null, bsInterval = null;
 
-  function doBackspace() {
+  // Held backspace repeats silently; only the first press taps
+  function doBackspace(repeat = false) {
     if (gameOver) return;
     input.value = input.value.slice(0, -1);
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    flash(backspace);
+    flash(backspace, !repeat);
     input.focus({ preventScroll: true });
   }
 
@@ -1725,7 +1752,7 @@ function setupOnscreenKeyboard() {
       e.preventDefault();
       doBackspace();
       bsTimer = setTimeout(() => {
-        bsInterval = setInterval(doBackspace, 80);
+        bsInterval = setInterval(() => doBackspace(true), 80);
       }, 400);
     },
     { passive: false },

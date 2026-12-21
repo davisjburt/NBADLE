@@ -10,7 +10,7 @@ let playersLoaded = null; // Promise for the one-time /players.json load
 let targetPlayer = null;  // In versus this stays null until the server reveals it
 let targetImages = null;
 let currentMode = "classic";
-let startersOnly = false;
+let startersOnly = false;  // shared by Solo and Versus create; remembered per device
 let guessCount = 0;
 let gameOver = false;
 let guessRows = [];          // comparison rows for this round, oldest first
@@ -37,7 +37,7 @@ let vsPingTimer = null;
 let vsPollingInterval = null;  // fallback while the socket is down
 let vsUpdateChain = Promise.resolve();
 let vsRound = 1;
-let vsStartersOnly = false;
+let vsRoomStarters = false; // the room's own setting, which joiners didn't choose
 
 // Touch detection
 const IS_TOUCH = navigator.maxTouchPoints > 0 || "ontouchstart" in window;
@@ -917,8 +917,14 @@ function resetHintVisuals() {
   setHintLabel("Show hint");
 }
 
+function modeName(mode) {
+  return mode === "stats" ? "Stats" : "Classic";
+}
+
 function setBoardMode() {
-  $("game-mode-label").textContent = currentMode === "classic" ? "Classic" : "Stats";
+  // Solo shows its Starters switch in the header; Versus hides it, so say it here
+  $("game-mode-label").textContent =
+    modeName(currentMode) + (vsMode && vsRoomStarters ? " · Starters" : "");
   $("classic-header").style.display = currentMode === "classic" ? "" : "none";
   $("stats-header").style.display = currentMode === "stats" ? "" : "none";
 }
@@ -1105,9 +1111,7 @@ function setupVersusCreate() {
     }
   });
 
-  $("vs-starter-toggle").addEventListener("change", (e) => {
-    vsStartersOnly = e.target.checked;
-  });
+  $("vs-starter-toggle").addEventListener("change", (e) => setStartersPref(e.target.checked));
 
   document.querySelectorAll(".mode-card[data-vs-mode]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -1133,6 +1137,7 @@ function showWaitingStep(status) {
   $("vs-pin-display").textContent = vsPin || "------";
   $("vs-waiting-status").textContent = status;
   $("vs-lobby-seats").replaceChildren();
+  $("vs-lobby-mode").textContent = "";
   $("vs-start-btn").style.display = "none";
   setCopyLabel("Copy PIN");
   setInviteLabel("Invite link");
@@ -1182,6 +1187,9 @@ function renderLobby(state) {
 
 function showLobby(state) {
   showWaitingStep("");
+  vsRoomStarters = !!state.starters_only;
+  $("vs-lobby-mode").textContent =
+    `${modeName(state.mode)} · ${vsRoomStarters ? "Starters only" : "All players"}`;
   renderLobby(state);
   const startBtn = $("vs-start-btn");
   startBtn.textContent = "Start game";
@@ -1195,7 +1203,7 @@ async function createVsGame(mode) {
   showWaitingStep("Creating game…");
 
   try {
-    const data = await postVs("create", { mode, starters_only: vsStartersOnly });
+    const data = await postVs("create", { mode, starters_only: startersOnly });
 
     vsPin = data.pin;
     vsSlot = data.slot;
@@ -1323,6 +1331,7 @@ async function joinVsGame() {
 // `state` is the server's room state, so reconnecting players restore accurate counts.
 async function startVsGame(state) {
   vsMode = true;
+  vsRoomStarters = !!state.starters_only;
   vsWinner = null;
   vsWinBy = null;
   vsOut = false;
@@ -1545,6 +1554,7 @@ function resetVsState() {
   vsLateJoin = false;
   vsGameStarted = false;
   vsRound = 1;
+  vsRoomStarters = false;
   targetPlayer = null;
   targetImages = null;
 }
@@ -1653,9 +1663,37 @@ function setupGiveUp() {
 }
 
 // ── Starter toggle ─────────────────────────────────────────────
+// ── Starters preference ────────────────────────────────────────
+// One setting behind both switches (Solo header, Versus create), kept across
+// visits. The switches are always set from it, so a checkbox the browser
+// restored on its own can't show a value the game doesn't use.
+const STARTERS_KEY = "nbadle_starters_only";
+
+function setStartersPref(on) {
+  startersOnly = !!on;
+  $("starter-toggle").checked = startersOnly;
+  $("vs-starter-toggle").checked = startersOnly;
+  try {
+    localStorage.setItem(STARTERS_KEY, startersOnly ? "1" : "0");
+  } catch {
+    // Not persisted; still applies for this visit
+  }
+}
+
+function loadStartersPref() {
+  let on = false;
+  try {
+    on = localStorage.getItem(STARTERS_KEY) === "1";
+  } catch {
+    // Storage unavailable
+  }
+  setStartersPref(on);
+}
+
 function setupStarterToggle() {
+  loadStartersPref();
   $("starter-toggle").addEventListener("change", async (e) => {
-    startersOnly = e.target.checked;
+    setStartersPref(e.target.checked);
     resetHintVisuals();
     resetRound();
     await fetchPlayers();

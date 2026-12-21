@@ -22,7 +22,8 @@ jobs:
 
       - run: pip install -r scripts/requirements.txt
 
-      # If www.nba.com rosters come back incomplete, the script keeps the existing
+      # Data comes from ESPN (plus Wikidata for new players' NBA ids); no secrets needed.
+      # If ESPN rosters come back incomplete, the script keeps the existing
       # roster and averages and only refreshes starter flags (with a warning). It exits
       # non-zero only if nothing could be updated, so we warn instead of failing the run.
       - name: Fetch players

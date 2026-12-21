@@ -2,10 +2,15 @@
 # Rebuilds public/players.json.
 # Run from anywhere: python scripts/refresh_players.py
 #
-# Rosters and bio (team, jersey, position, height) come from www.nba.com/players and
-# ages from player pages; both embed their data as JSON. Per-game averages come from
-# stats.nba.com when it responds; it often blocks cloud and residential IPs, so
-# otherwise each player keeps the averages already in players.json (matched by id).
+# Everything comes from ESPN's free public endpoints (no key): rosters and bio
+# (team, jersey, position, height, age) from each team's roster, and per-game
+# averages and games started from each team's player stats. www.nba.com and
+# stats.nba.com block automated requests, so nothing is fetched from the NBA.
+# Each player's id is still their NBA person id, because headshots come from
+# cdn.nba.com by that id: an ESPN player keeps the id they already have in
+# players.json (matched by name, see match_espn), and anyone new gets theirs from
+# Wikidata, which records both ids for each player. A rostered player with no NBA
+# id either way is left out, with a warning.
 # is_starter comes from games started on ESPN (see "Starters" below).
 # If the roster data looks incomplete, keeps the roster and averages already in
 # players.json and only refreshes is_starter; exits 1 if that fails too.
@@ -43,38 +48,17 @@ USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
 )
-STATS_HEADERS = {
-    "Host": "stats.nba.com",
-    "Accept": "application/json, text/plain, */*",
-    "x-nba-stats-token": "true",
-    "x-nba-stats-origin": "stats",
-    "User-Agent": USER_AGENT,
-    "Referer": "https://www.nba.com/",
-    "Origin": "https://www.nba.com",
-    "Accept-Language": "en-US,en;q=0.9",
-}
-NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S)
+# Wikidata's query service asks clients to name themselves rather than pose as a browser.
+WIKIDATA_SPARQL = "https://query.wikidata.org/sparql"
+WIKIDATA_UA = "NBADLE-player-refresh/1.0 (python-requests)"
 
 session = requests.Session()
 session.headers["User-Agent"] = USER_AGENT
 
 
-# ── www.nba.com rosters ───────────────────────────────────────────────────────
+# ── Rosters (ESPN) ───────────────────────────────────────────────────────────
 
-def page_props(path, attempts=3):
-    url = f"https://www.nba.com/{path}"
-    for i in range(attempts):
-        try:
-            res = session.get(url, timeout=30)
-            res.raise_for_status()
-            match = NEXT_DATA_RE.search(res.text)
-            if not match:
-                raise ValueError("no __NEXT_DATA__ on page")
-            return json.loads(match.group(1))["props"]["pageProps"]
-        except Exception as e:
-            print(f"  {url} attempt {i + 1} failed: {e}")
-            time.sleep(2 * (i + 1))
-    return None
+ESPN_SITE = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
 
 
 def to_int(val):
@@ -84,16 +68,16 @@ def to_int(val):
         return None
 
 
-def format_height(h):
-    # "6-8" -> 6'8"
-    feet, _, inches = str(h or "").partition("-")
-    if not feet.isdigit() or not inches.isdigit():
+def format_height(inches):
+    # 80.0 (inches) -> 6'8"
+    total = to_int(round(inches)) if isinstance(inches, (int, float)) else None
+    if not total:
         return None
-    return f"{feet}'{inches}\""
+    return f"{total // 12}'{total % 12}\""
 
 
 def age_from_birthdate(iso, today=None):
-    # "1999-09-19T00:00:00" -> age in whole years
+    # "1999-09-19T07:00Z" -> age in whole years
     try:
         born = date.fromisoformat(str(iso)[:10])
     except ValueError:
@@ -102,63 +86,74 @@ def age_from_birthdate(iso, today=None):
     return today.year - born.year - ((today.month, today.day) < (born.month, born.day))
 
 
-def fetch_ages(listing):
-    # Each player page embeds that player's full current team roster with ages,
-    # so one page per team covers nearly everyone.
-    ages = {}
-    by_team = {}
-    for p in listing:
-        by_team.setdefault(p["TEAM_ABBREVIATION"], []).append(p["PERSON_ID"])
-
-    for abbr, ids in sorted(by_team.items()):
-        props = page_props(f"player/{ids[0]}")
-        roster = ((props or {}).get("player") or {}).get("roster") or []
-        for r in roster:
-            if r.get("PLAYER_ID") is not None:
-                ages[r["PLAYER_ID"]] = to_int(r.get("AGE"))
-        print(f"  {abbr}: ages for {sum(1 for i in ids if i in ages)}/{len(ids)} players")
-        time.sleep(0.3)
-
-    # Anyone not on their team's roster block yet (e.g. just signed): use their own page
-    for p in listing:
-        pid = p["PERSON_ID"]
-        if ages.get(pid) is None:
-            info = ((page_props(f"player/{pid}") or {}).get("player") or {}).get("info") or {}
-            ages[pid] = age_from_birthdate(info.get("BIRTHDATE"))
-            time.sleep(0.3)
-    return ages
-
-
-def fetch_rosters():
-    props = page_props("players")
-    listing = [
-        p for p in (props or {}).get("players", [])
-        if p.get("ROSTER_STATUS") == 1 and p.get("TEAM_ABBREVIATION") in TEAM_INFO
-    ]
-    teams = {p["TEAM_ABBREVIATION"] for p in listing}
-    if len(teams) < len(TEAM_INFO):
-        print(f"  Player listing covers only {len(teams)} teams")
-        return None
-    print(f"  {len(listing)} rostered players across {len(teams)} teams")
-
-    ages = fetch_ages(listing)
-    players = []
-    for p in listing:
-        abbr = p["TEAM_ABBREVIATION"]
+def fetch_rosters(teams):
+    """Every team's current roster (two-way players included), as
+    {espn_id: player fields minus id and stats}; None if any team's roster is missing."""
+    roster = {}
+    for espn_id, abbr in sorted(teams.items(), key=lambda t: t[1]):
+        athletes = (espn_json(f"{ESPN_SITE}/teams/{espn_id}/roster") or {}).get("athletes") or []
+        if not athletes:
+            print(f"  No roster for {abbr}")
+            return None
         conf, div = TEAM_INFO[abbr]
-        players.append({
-            "id": p["PERSON_ID"],
-            "name": f"{p['PLAYER_FIRST_NAME']} {p['PLAYER_LAST_NAME']}".strip(),
-            "team": abbr,
-            "conf": conf,
-            "div": div,
-            "pos": p.get("POSITION") or "G",
-            "height": format_height(p.get("HEIGHT")),
-            "age": ages.get(p["PERSON_ID"]),
-            # Unknown jersey stays null rather than pretending to be #0
-            "number": to_int(p.get("JERSEY_NUMBER")),
-        })
-    return players
+        for a in athletes:
+            age = age_from_birthdate(a.get("dateOfBirth"))
+            roster[a["id"]] = {
+                "name": a.get("displayName") or a.get("fullName") or "",
+                "team": abbr,
+                "conf": conf,
+                "div": div,
+                "pos": (a.get("position") or {}).get("abbreviation") or "G",
+                "height": format_height(a.get("height")),
+                "age": age if age is not None else to_int(a.get("age")),
+                # Unknown jersey stays null rather than pretending to be #0
+                "number": to_int(a.get("jersey")),
+            }
+        time.sleep(0.2)
+    print(f"  {len(roster)} rostered players across {len(teams)} teams")
+    return roster
+
+
+# ── NBA ids ──────────────────────────────────────────────────────────────────
+
+def wikidata_nba_ids(espn_ids):
+    """{espn_id: nba_id} from Wikidata (ESPN NBA ID P3685 -> NBA.com player ID P3647).
+    Skips any ESPN id with more than one NBA id. Returns {} if Wikidata is down."""
+    values = " ".join(f'"{e}"' for e in espn_ids if e.isdigit())
+    if not values:
+        return {}
+    query = f"SELECT ?espn ?nba WHERE {{ VALUES ?espn {{ {values} }} ?item wdt:P3685 ?espn; wdt:P3647 ?nba. }}"
+    try:
+        res = requests.get(
+            WIKIDATA_SPARQL, params={"query": query}, timeout=60,
+            headers={"Accept": "application/sparql-results+json", "User-Agent": WIKIDATA_UA},
+        )
+        res.raise_for_status()
+        rows = res.json()["results"]["bindings"]
+    except Exception as e:
+        print(f"  Wikidata unavailable: {e}")
+        return {}
+    found = {}
+    for r in rows:
+        found.setdefault(r["espn"]["value"], set()).add(r["nba"]["value"])
+    return {e: int(next(iter(n))) for e, n in found.items()
+            if len(n) == 1 and next(iter(n)).isdigit()}
+
+
+def assign_nba_ids(roster, previous):
+    """{espn_id: nba_id}: the id each player already has in players.json, else Wikidata's."""
+    ids = {espn_id: nba_id for nba_id, espn_id in match_espn(previous, roster).items()}
+    kept = len(ids)
+    missing = [eid for eid in roster if eid not in ids]
+    used = set(ids.values())
+    added = 0
+    for eid, nba_id in wikidata_nba_ids(missing).items():
+        if nba_id not in used:
+            ids[eid] = nba_id
+            used.add(nba_id)
+            added += 1
+    print(f"  {kept} kept their id from players.json, {added} new ids from Wikidata")
+    return ids
 
 
 # ── Season averages ──────────────────────────────────────────────────────────
@@ -174,42 +169,29 @@ def candidate_seasons(today=None):
     return [season_string(start), season_string(start - 1)]
 
 
-def fetch_live_stats():
-    for season in candidate_seasons():
-        try:
-            res = session.get(
-                "https://stats.nba.com/stats/leaguedashplayerstats",
-                headers=STATS_HEADERS,
-                timeout=20,
-                params={
-                    "Season": season, "SeasonType": "Regular Season",
-                    "PerMode": "PerGame", "MeasureType": "Base", "LeagueID": "00",
-                    "LastNGames": 0, "Month": 0, "OpponentTeamID": 0,
-                    "PaceAdjust": "N", "Period": 0, "PlusMinus": "N", "Rank": "N",
-                },
-            )
-            res.raise_for_status()
-            result = res.json()["resultSets"][0]
-            cols = result["headers"]
-            rows = [dict(zip(cols, row)) for row in result["rowSet"]]
-            if rows:
-                print(f"  Got {season} averages for {len(rows)} players from stats.nba.com")
-                return {
-                    r["PLAYER_ID"]: {k: float(r[k.upper()] or 0) for k in STAT_KEYS}
-                    for r in rows
-                }
-            print(f"  stats.nba.com returned no rows for {season}")
-        except Exception as e:
-            print(f"  stats.nba.com unavailable for {season}: {e}")
+def espn_averages(teams):
+    """({espn_id: {stat: per game}}, season) for this season, or last season's if
+    nobody has played yet; None if ESPN is unavailable. A player traded mid-season
+    has their stints added up (see fetch_games_started)."""
+    season_year = int(candidate_seasons()[0][:4]) + 1
+    for year in (season_year, season_year - 1):
+        data = fetch_games_started(teams, year)
+        if not data:
+            return None
+        played = {eid: p for eid, p in data[0].items() if p["gp"] > 0}
+        if played:
+            return ({eid: {k: p["totals"][k] / p["gp"] for k in STAT_KEYS} for eid, p in played.items()},
+                    season_string(year - 1))
+        print(f"  No {season_string(year - 1)} games played yet")
     return None
 
 
-def previous_stats():
+def previous_players():
     try:
         with open(OUT_FILE) as f:
-            return {p["id"]: {k: p.get(k, 0.0) for k in STAT_KEYS} for p in json.load(f)}
+            return json.load(f)
     except (OSError, ValueError):
-        return {}
+        return []
 
 
 # ── Starters (games started, from ESPN) ──────────────────────────────────────
@@ -235,6 +217,9 @@ SMALL_SAMPLE_GP = 10
 ESPN_BASE = "https://site.web.api.espn.com/apis/site/v2/sports/basketball/nba"
 ESPN_ABBR = {"GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}
 NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
+# Season totals collected alongside games started, for the per-game averages
+STAT_TOTALS = {"pts": "points", "reb": "rebounds", "ast": "assists",
+               "stl": "steals", "blk": "blocks", "fg3m": "threePointFieldGoalsMade"}
 
 
 def espn_json(url, attempts=3):
@@ -259,9 +244,19 @@ def espn_teams():
     return out if set(out.values()) == set(TEAM_INFO) else None
 
 
+_team_stats_cache = {}
+
+
 def fetch_games_started(teams, season_year):
     """season_year is ESPN's: the year the season ends (2027 for 2026-27).
-    Returns ({espn_id: {name, team, gp, gs}}, {team: games played}), or None."""
+    Returns ({espn_id: {name, team, gp, gs, totals}}, {team: games played}), or None.
+    Fetched once per season per run: averages and starters both use it."""
+    if season_year not in _team_stats_cache:
+        _team_stats_cache[season_year] = _fetch_team_stats(teams, season_year)
+    return _team_stats_cache[season_year]
+
+
+def _fetch_team_stats(teams, season_year):
     players, team_games = {}, {}
     for espn_id, abbr in sorted(teams.items(), key=lambda t: t[1]):
         data = espn_json(f"{ESPN_BASE}/teams/{espn_id}/athletes/statistics?season={season_year}&seasontype=2")
@@ -274,9 +269,12 @@ def fetch_games_started(teams, season_year):
             a = leader["athlete"]
             vals = {s["name"]: s.get("value") for c in leader.get("statistics", []) for s in c.get("stats", [])}
             # A player traded mid-season shows up under each team; add the stints up.
-            p = players.setdefault(a["id"], {"name": a["displayName"], "team": abbr, "gp": 0, "gs": 0})
+            p = players.setdefault(a["id"], {"name": a["displayName"], "team": abbr, "gp": 0, "gs": 0,
+                                             "totals": dict.fromkeys(STAT_KEYS, 0.0)})
             p["gp"] += int(vals.get("gamesPlayed") or 0)
             p["gs"] += int(vals.get("gamesStarted") or 0)
+            for k, name in STAT_TOTALS.items():
+                p["totals"][k] += float(vals.get(name) or 0)
         time.sleep(0.2)
     return players, team_games
 
@@ -393,26 +391,61 @@ def refresh_starters_only():
 
 
 def main():
-    print("Fetching rosters from www.nba.com...")
-    players = fetch_rosters()
-    if not players or len(players) < MIN_PLAYERS:
+    previous = previous_players()
+
+    print("Fetching rosters from ESPN...")
+    teams = espn_teams()
+    roster = fetch_rosters(teams) if teams else None
+    players = []
+    if roster:
+        print("Matching ESPN players to NBA ids...")
+        nba_ids = assign_nba_ids(roster, previous)
+        no_id = sorted(f"{e['name']} ({e['team']})" for eid, e in roster.items() if eid not in nba_ids)
+        if no_id:
+            print(f"::warning::No NBA id for {len(no_id)} rostered players, left out: {', '.join(no_id)}")
+        prev_by_id = {p["id"]: p for p in previous}
+        for espn_id, e in roster.items():
+            if espn_id not in nba_ids:
+                continue
+            old = prev_by_id.get(nba_ids[espn_id], {})
+            players.append({
+                "id": nba_ids[espn_id],
+                "espn_id": espn_id,  # dropped before writing
+                # A player already in players.json keeps their NBA name spelling and
+                # NBA position (G-F, F-C...), which is finer than ESPN's G/F/C.
+                "name": old.get("name") or e["name"],
+                "team": e["team"],
+                "conf": e["conf"],
+                "div": e["div"],
+                "pos": old.get("pos") or e["pos"],
+                "height": e["height"] or old.get("height"),
+                "age": e["age"],
+                "number": e["number"],
+            })
+    if len(players) < MIN_PLAYERS:
         print("Roster data incomplete; keeping the existing roster and averages.")
         print("::warning::Roster fetch failed; kept the existing roster and averages")
         refresh_starters_only()
         return
 
-    print("Fetching season averages...")
-    stats = fetch_live_stats()
-    source = "stats.nba.com"
-    if stats is None:
-        stats = previous_stats()
-        source = "previous players.json"
+    print("Fetching season averages from ESPN...")
+    averages = espn_averages(teams)
+    zero = dict.fromkeys(STAT_KEYS, 0.0)
+    if averages:
+        stats, season = averages
+        source = f"ESPN {season}"
+        for p in players:
+            s = stats.get(p["espn_id"], zero)
+            p.update({k: round(float(s[k]), 1) for k in STAT_KEYS})
+    else:
+        source = "previous players.json (ESPN stats unavailable)"
         print("  Falling back to the averages already in players.json")
-
-    zero = {k: 0.0 for k in STAT_KEYS}
+        prev_stats = {p["id"]: p for p in previous}
+        for p in players:
+            s = prev_stats.get(p["id"], zero)
+            p.update({k: round(float(s.get(k, 0)), 1) for k in STAT_KEYS})
     for p in players:
-        s = stats.get(p["id"], zero)
-        p.update({k: round(float(s[k]), 1) for k in STAT_KEYS})
+        del p["espn_id"]
     no_stats = sum(1 for p in players if not any(p[k] for k in STAT_KEYS))
 
     print("Fetching games started from ESPN...")
@@ -430,8 +463,9 @@ def main():
         f.write("\n")
 
     print(
-        f"Wrote {len(players)} players to {os.path.normpath(OUT_FILE)}\n"
-        f"  averages from {source}; {no_stats} players without averages (e.g. rookies)\n"
+        f"Wrote {len(players)} players on {len({p['team'] for p in players})} teams "
+        f"to {os.path.normpath(OUT_FILE)}\n"
+        f"  averages from {source}; {no_stats} players without averages (no games yet this season)\n"
         f"  {sum(p['is_starter'] for p in players)} starters (games started from {starter_source}), "
         f"{sum(p['number'] is None for p in players)} without a jersey number"
     )

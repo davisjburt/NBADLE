@@ -21,8 +21,14 @@ let soloOutcome = null;      // 'won' | 'lost' | 'gaveup'
 let vsMode = false;
 let vsPin = null;
 let vsPlayerId = null;
-let vsRole = null;         // 'host' | 'challenger'
-let vsWinner = null;       // 'host' | 'challenger' | null
+let vsSlot = null;         // our seat in the room, 0–3; seat 0 created it
+let vsHostSlot = 0;        // seat that starts games and rematches
+let vsPlayers = [];        // latest public player list from the server
+let vsCounts = {};         // seat -> highest guess count seen this round
+let vsWinner = null;       // winning seat, or null
+let vsWinBy = null;        // 'guess' | 'forfeit'
+let vsOut = false;         // we gave up but others are still racing
+let vsLateJoin = false;    // we arrived after this round was decided
 let vsGameStarted = false;
 let vsSocket = null;           // live updates from the room
 let vsSocketRetries = 0;
@@ -30,9 +36,7 @@ let vsReconnectTimer = null;
 let vsPingTimer = null;
 let vsPollingInterval = null;  // fallback while the socket is down
 let vsUpdateChain = Promise.resolve();
-let vsOpponentGuessCount = 0;
 let vsRound = 1;
-let vsForfeitedBy = null;  // role that gave up this round, if any
 let vsStartersOnly = false;
 
 // Touch detection
@@ -505,27 +509,37 @@ function showResult() {
 
   if (vsMode) {
     kicker.textContent = `Versus · Round ${vsRound}`;
-    if (vsForfeitedBy === vsRole) {
-      title.textContent = "You gave up";
-      sub.textContent = "Your opponent wins this round.";
-    } else if (vsForfeitedBy) {
-      won = true;
-      title.textContent = "Opponent gave up";
+    const me = vsPlayers.find((p) => p.slot === vsSlot);
+    const guesses = `${guessCount} ${guessCount === 1 ? "guess" : "guesses"}`;
+    const winnerName = vsWinner === null ? null : vsName(vsWinner);
+    won = vsWinner === vsSlot;
+    if (won && vsWinBy === "forfeit") {
+      title.textContent = vsOpponents().length > 1 ? "Everyone else is out" : "Opponent gave up";
       sub.textContent = "You win this round.";
+    } else if (won) {
+      title.textContent = "You won!";
+      sub.textContent = `Solved in ${guesses}.`;
+    } else if (vsLateJoin) {
+      title.textContent = winnerName ? `${winnerName} got it` : "Round over";
+      sub.textContent = "You joined after this round ended.";
+    } else if (me?.forfeited || me?.left) {
+      title.textContent = "You gave up";
+      sub.textContent = winnerName ? `${winnerName} wins this round.` : "Nobody wins this round.";
+    } else if (winnerName) {
+      title.textContent = `${winnerName} got it`;
+      sub.textContent = `They beat you to it. You'd made ${guesses}.`;
     } else {
-      won = vsWinner === vsRole;
-      title.textContent = won ? "You won!" : "Opponent got it";
-      sub.textContent = won
-        ? `Solved in ${guessCount} ${guessCount === 1 ? "guess" : "guesses"}.`
-        : `They beat you to it. You'd made ${guessCount} ${guessCount === 1 ? "guess" : "guesses"}.`;
+      title.textContent = "Round over";
+      sub.textContent = "Everyone gave up.";
     }
-    // Host starts the rematch; the challenger's game restarts automatically
-    rematchBtn.style.display = vsRole === "host" ? "" : "none";
+    // The host starts the rematch; everyone else's game restarts automatically
+    const isHost = vsSlot === vsHostSlot;
+    rematchBtn.style.display = isHost ? "" : "none";
     rematchBtn.disabled = false;
     rematchBtn.textContent = "Play Again";
     playAgainBtn.textContent = "Leave";
     playAgainBtn.className = "btn btn--ghost";
-    if (vsRole !== "host") sub.textContent += " A new round starts when the host taps Play Again.";
+    if (!isHost) sub.textContent += " A new round starts when the host taps Play Again.";
     shareBtn.style.display = "none";
     $("result-stats").innerHTML = "";
   } else {
@@ -909,15 +923,60 @@ function setBoardMode() {
 }
 
 // ── VS UI helpers ──────────────────────────────────────────────
+// Everyone else still in the room
+function vsOpponents() {
+  return vsPlayers.filter((p) => p.slot !== vsSlot && !p.left);
+}
+
+// Seats have fixed names; a two-player game keeps calling the other side "Opponent".
+function vsName(slot, short = false) {
+  if (vsOpponents().length === 1 && slot !== vsSlot) return "Opponent";
+  if (slot === 0) return "Host";
+  return short ? `P${slot + 1}` : `Player ${slot + 1}`;
+}
+
+function renderScoreboard() {
+  $("vs-your-guesses").textContent = guessCount;
+  const opps = vsOpponents();
+  const wrap = $("vs-opponents");
+  wrap.classList.toggle("score-opps--multi", opps.length > 1);
+  const cells = opps.map((p) => {
+    const cell = document.createElement("div");
+    cell.className = "score score--opp";
+    const out = p.forfeited && !vsLateJoin;
+    cell.classList.toggle("is-out", out);
+    const label = document.createElement("span");
+    label.className = "score-label";
+    label.textContent = vsName(p.slot, true);
+    if (out) {
+      const note = document.createElement("span");
+      note.className = "sr-only";
+      note.textContent = " (gave up)";
+      label.append(note);
+    }
+    const value = document.createElement("strong");
+    value.className = "score-value";
+    value.textContent = vsCounts[p.slot] || 0;
+    cell.append(label, value);
+    return cell;
+  });
+  if (!cells.length) {
+    // Everyone else left; keep the layout steady
+    const cell = document.createElement("div");
+    cell.className = "score score--opp is-out";
+    cell.innerHTML = '<span class="score-label">Opponent</span><strong class="score-value">–</strong>';
+    cells.push(cell);
+  }
+  wrap.replaceChildren(...cells);
+}
+
 function enterVsGameUi() {
   $("vs-status-bar").style.display = "";
   document.querySelector(".starter-filter").style.display = "none";
   $("stats-button").style.display = "none";
   $("give-up-button").querySelector("span").textContent = "Forfeit";
-  // Counts and PIN are read from the live state variables at call time
-  $("vs-your-guesses").textContent = guessCount;
-  $("vs-opponent-guesses").textContent = vsOpponentGuessCount;
   $("vs-game-pin").textContent = vsPin || "------";
+  renderScoreboard();
 }
 
 function exitVsGameUi() {
@@ -980,26 +1039,31 @@ function setupVersusLobby() {
   });
 
   $("join-game-btn").addEventListener("click", () => {
-    $("pin-input").value = "";
-    $("join-error").style.display = "none";
-    $("join-game-submit-btn").disabled = false;
-    $("join-game-submit-btn").textContent = "Join Game";
-    showScreen("versus-join-screen");
+    openJoinScreen();
     if (!SHOW_OSK) $("pin-input").focus();
   });
 }
 
 // ── Versus create ──────────────────────────────────────────────
+const PIN_RE = /^[A-HJ-NP-Z2-9]{6}$/;
+
 function setCopyLabel(text) {
   $("copy-pin-btn").querySelector("span").textContent = text;
+}
+
+function setInviteLabel(text) {
+  $("invite-link-btn").querySelector("span").textContent = text;
+}
+
+function inviteUrl(pin) {
+  return `${location.origin}${location.pathname}?join=${pin}`;
 }
 
 function setupVersusCreate() {
   $("vs-create-back-btn").addEventListener("click", () => showScreen("versus-lobby-screen"));
 
   $("cancel-vs-btn").addEventListener("click", () => {
-    stopVsSync();
-    vsPin = null;
+    leaveVsRoom();
     showScreen("versus-lobby-screen");
   });
 
@@ -1008,6 +1072,36 @@ function setupVersusCreate() {
     navigator.clipboard.writeText(pin).catch(() => {});
     setCopyLabel("Copied!");
     setTimeout(() => setCopyLabel("Copy PIN"), 2000);
+  });
+
+  $("invite-link-btn").addEventListener("click", async () => {
+    if (!vsPin) return;
+    const url = inviteUrl(vsPin);
+    // Phones get the share sheet; everything else copies the link
+    if (navigator.maxTouchPoints > 0 && navigator.share) {
+      try {
+        await navigator.share({ title: "NBADLE Versus", text: "Join my NBADLE game", url });
+        return;
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+      }
+    }
+    navigator.clipboard.writeText(url).catch(() => {});
+    setInviteLabel("Link copied!");
+    setTimeout(() => setInviteLabel("Invite link"), 2000);
+  });
+
+  $("vs-start-btn").addEventListener("click", async () => {
+    const btn = $("vs-start-btn");
+    btn.disabled = true;
+    btn.textContent = "Starting…";
+    try {
+      await queueVsUpdate(await postVs("start"));
+    } catch (err) {
+      toast(err.data?.error || "Couldn't start the game. Try again.");
+      btn.disabled = false;
+      btn.textContent = "Start game";
+    }
   });
 
   $("vs-starter-toggle").addEventListener("change", (e) => {
@@ -1037,7 +1131,61 @@ function showWaitingStep(status) {
   $("vs-waiting-step").style.display = "";
   $("vs-pin-display").textContent = vsPin || "------";
   $("vs-waiting-status").textContent = status;
+  $("vs-lobby-seats").replaceChildren();
+  $("vs-start-btn").style.display = "none";
   setCopyLabel("Copy PIN");
+  setInviteLabel("Invite link");
+}
+
+// Seats, status line and the host's Start button, from the room's public state
+function renderLobby(state) {
+  vsHostSlot = state.host_slot ?? vsHostSlot;
+  vsPlayers = state.players || [];
+  const present = vsPlayers.filter((p) => !p.left);
+  const max = state.max_players || 4;
+
+  const seats = [];
+  for (let i = 0; i < max; i++) {
+    const p = present[i];
+    const li = document.createElement("li");
+    li.className = "lobby-seat" + (p ? " is-filled" : "");
+    if (p) {
+      li.textContent = p.slot === 0 ? "Host" : `Player ${p.slot + 1}`;
+      if (p.slot === vsSlot) {
+        li.classList.add("is-you");
+        const you = document.createElement("span");
+        you.className = "lobby-you";
+        you.textContent = "You";
+        li.append(you);
+      }
+    } else {
+      li.textContent = "Open seat";
+    }
+    seats.push(li);
+  }
+  $("vs-lobby-seats").replaceChildren(...seats);
+
+  const isHost = vsSlot === vsHostSlot;
+  const count = `${present.length} of ${max} players`;
+  let status;
+  if (!isHost) status = `${count} · waiting for the host to start`;
+  else if (present.length < 2) status = "Waiting for players to join…";
+  else if (present.length < max) status = `${count} · start now or wait for more`;
+  else status = `${count} · lobby full`;
+  $("vs-waiting-status").textContent = status;
+
+  const startBtn = $("vs-start-btn");
+  startBtn.style.display = isHost ? "" : "none";
+  if (startBtn.textContent !== "Starting…") startBtn.disabled = present.length < 2;
+}
+
+function showLobby(state) {
+  showWaitingStep("");
+  renderLobby(state);
+  const startBtn = $("vs-start-btn");
+  startBtn.textContent = "Start game";
+  startBtn.disabled = (state.players || []).filter((p) => !p.left).length < 2;
+  showScreen("versus-create-screen");
 }
 
 async function createVsGame(mode) {
@@ -1049,19 +1197,43 @@ async function createVsGame(mode) {
     const data = await postVs("create", { mode, starters_only: vsStartersOnly });
 
     vsPin = data.pin;
-    vsRole = "host";
+    vsSlot = data.slot;
     vsRound = data.round;
     vsGameStarted = false;
     targetPlayer = null;
     targetImages = null;
 
-    showWaitingStep("Waiting for opponent…");
-    // Live updates tell us when the challenger joins
+    showLobby(data);
+    // Live updates fill the seats as players join
     startVsSync();
   } catch (err) {
     console.error("Failed to create VS game", err);
     $("vs-waiting-status").textContent = "Error creating game. Tap × and try again.";
   }
+}
+
+// Gives up our seat on the server and stops listening. Fire-and-forget, so it
+// still lands while the page moves on (or closes).
+function leaveVsRoom() {
+  const pin = vsPin;
+  stopVsSync();
+  vsPin = null;
+  if (!pin) return;
+  fetch("/api/vs/leave", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pin, player_id: vsPlayerId }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+// The room closed under us: the host left the lobby, or it expired.
+function vsRoomGone(code) {
+  if (vsGameStarted) return; // mid-game the board stays up; moves will fail politely
+  stopVsSync();
+  vsPin = null;
+  showScreen("versus-lobby-screen");
+  toast(code === 4410 ? "The host closed the lobby." : "That game has ended.");
 }
 
 // ── Versus join ────────────────────────────────────────────────
@@ -1071,6 +1243,31 @@ function setupVersusJoin() {
   $("pin-input").addEventListener("keydown", async (e) => {
     if (e.key === "Enter") await joinVsGame();
   });
+}
+
+function openJoinScreen(pin = "") {
+  $("pin-input").value = pin;
+  $("join-error").style.display = "none";
+  $("join-game-submit-btn").disabled = false;
+  $("join-game-submit-btn").textContent = "Join Game";
+  showScreen("versus-join-screen");
+}
+
+// An invite link (?join=PIN) drops the visitor straight into that lobby.
+async function joinFromInviteLink() {
+  const params = new URLSearchParams(location.search);
+  const pin = (params.get("join") || "").trim().toUpperCase();
+  if (!params.has("join")) return;
+  // Drop the PIN from the address bar so a refresh or shared URL doesn't rejoin
+  params.delete("join");
+  const rest = params.toString();
+  history.replaceState(null, "", location.pathname + (rest ? `?${rest}` : "") + location.hash);
+  openJoinScreen(PIN_RE.test(pin) ? pin : "");
+  if (PIN_RE.test(pin)) await joinVsGame();
+  else {
+    $("join-error").textContent = "That invite link isn't valid. Enter the PIN instead.";
+    $("join-error").style.display = "";
+  }
 }
 
 async function joinVsGame() {
@@ -1101,22 +1298,21 @@ async function joinVsGame() {
     return;
   }
 
-  vsRole = data.role; // 'host' | 'challenger'
+  vsSlot = data.slot;
   vsRound = data.round;
   currentMode = data.mode;
-  targetPlayer = data.target_player; // only present once the round is decided
   targetImages = null;
 
-  // Host reconnecting before challenger arrived — back to waiting screen
-  if (data.role === "host" && !data.started) {
+  // Not started yet (new player, or anyone rejoining the lobby): wait there
+  if (!data.started) {
     vsGameStarted = false;
-    showWaitingStep("Waiting for opponent…");
-    showScreen("versus-create-screen");
+    targetPlayer = null;
+    showLobby(data);
     startVsSync();
     return;
   }
 
-  // Host reconnecting mid-game, or challenger (new or returning)
+  // Joining or rejoining a game already in progress
   vsGameStarted = true;
   await startVsGame(data);
   startVsSync();
@@ -1127,8 +1323,12 @@ async function joinVsGame() {
 async function startVsGame(state) {
   vsMode = true;
   vsWinner = null;
-  vsForfeitedBy = null;
-  vsOpponentGuessCount = 0;
+  vsWinBy = null;
+  vsOut = false;
+  vsCounts = {};
+  vsPlayers = state.players || [];
+  const me = vsPlayers.find((p) => p.slot === vsSlot);
+  vsLateJoin = !!state.round_over && !me?.guess_count && !me?.forfeited && state.winner !== vsSlot;
   targetPlayer = null;
   targetImages = null;
 
@@ -1155,19 +1355,27 @@ async function startVsGame(state) {
 // Syncs counts/winner from any server response and ends the round when decided.
 async function applyVsState(state) {
   if (!state) return;
-  const mine = vsRole === "host" ? state.host_guess_count : state.challenger_guess_count;
-  const theirs = vsRole === "host" ? state.challenger_guess_count : state.host_guess_count;
+  vsHostSlot = state.host_slot ?? vsHostSlot;
+  if (state.players) vsPlayers = state.players;
   // Counts only rise within a round (startVsGame resets them), and snapshots can
-  // arrive out of order, so never let an older one move either count backwards.
-  guessCount = Math.max(guessCount, mine || 0);
-  vsOpponentGuessCount = Math.max(vsOpponentGuessCount, theirs || 0);
-  $("vs-your-guesses").textContent = guessCount;
-  $("vs-opponent-guesses").textContent = vsOpponentGuessCount;
+  // arrive out of order, so never let an older one move a count backwards.
+  for (const p of vsPlayers) vsCounts[p.slot] = Math.max(vsCounts[p.slot] || 0, p.guess_count || 0);
+  const me = vsPlayers.find((p) => p.slot === vsSlot);
+  guessCount = Math.max(guessCount, me?.guess_count || 0);
+  renderScoreboard();
 
-  if (state.winner && !gameOver) {
+  // Gave up while others are still racing: sit out until the round ends
+  if (me?.forfeited && !state.round_over && !vsOut && !gameOver) {
+    vsOut = true;
+    $("player-input").disabled = true;
+    clearSuggestions();
+    toast("You're out this round. Waiting for the others…");
+  }
+
+  if (state.round_over && !gameOver) {
     gameOver = true;
-    vsWinner = state.winner;
-    vsForfeitedBy = state.forfeited_by || null;
+    vsWinner = state.winner ?? null;
+    vsWinBy = state.win_by || null;
     if (state.target_player) {
       targetPlayer = state.target_player;
       targetImages = { headshot: "/api/headshot/" + targetPlayer.id };
@@ -1196,7 +1404,7 @@ function stopVsSync() {
   if (vsSocket) {
     const ws = vsSocket;
     vsSocket = null; // mark as intentional so onclose doesn't reconnect
-    ws.close(1000);
+    ws.close();
   }
 }
 
@@ -1232,7 +1440,11 @@ function connectVsSocket() {
     if (vsSocket !== ws) return; // replaced or closed on purpose
     vsSocket = null;
     clearInterval(vsPingTimer);
-    if (!vsPin || e.code === 4404) return; // room expired
+    if (!vsPin) return;
+    if (e.code === 4404 || e.code === 4410) {
+      vsRoomGone(e.code); // room expired or the host closed the lobby
+      return;
+    }
     startVsPolling();
     const delay = Math.min(30000, 1000 * 2 ** vsSocketRetries++);
     vsReconnectTimer = setTimeout(connectVsSocket, delay);
@@ -1257,6 +1469,7 @@ async function pollVsStatus() {
     const res = await fetch(`/api/vs/status/${vsPin}`);
     if (res.status === 404) {
       stopVsSync(); // room is gone; stop reconnecting
+      vsRoomGone(4404);
       return;
     }
     if (!res.ok) return;
@@ -1276,24 +1489,26 @@ function queueVsUpdate(data) {
 async function handleVsUpdate(data) {
   if (!vsPin || data.pin !== vsPin) return;
 
-  // Phase 1 — host waiting for challenger to join
-  if (vsRole === "host" && !vsGameStarted) {
+  // Phase 1 — in the lobby: fill seats until the host starts the game
+  if (!vsGameStarted) {
     if (data.started) {
       vsGameStarted = true;
       vsRound = data.round;
       await startVsGame(data);
+    } else {
+      renderLobby(data);
     }
     return;
   }
 
-  // Phase 3 — rematch: server round advanced (challenger detects host's Play Again)
+  // Phase 3 — rematch: server round advanced (everyone detects the host's Play Again)
   if (data.round > vsRound) {
     vsRound = data.round;
     await startVsGame(data);
     return;
   }
 
-  // Phase 2 — in-game: sync counts and detect the opponent winning or forfeiting
+  // Phase 2 — in-game: sync counts and detect someone winning or everyone else giving up
   if (data.round === vsRound) await applyVsState(data);
 }
 
@@ -1316,15 +1531,19 @@ function setupVsRematch() {
 
 // ── VS state reset ─────────────────────────────────────────────
 function resetVsState() {
-  stopVsSync();
+  leaveVsRoom();
   vsMode = false;
   vsPin = null;
-  vsRole = null;
+  vsSlot = null;
+  vsHostSlot = 0;
+  vsPlayers = [];
+  vsCounts = {};
   vsWinner = null;
+  vsWinBy = null;
+  vsOut = false;
+  vsLateJoin = false;
   vsGameStarted = false;
-  vsOpponentGuessCount = 0;
   vsRound = 1;
-  vsForfeitedBy = null;
   targetPlayer = null;
   targetImages = null;
 }
@@ -1337,7 +1556,7 @@ function setupBackButton() {
       const ok = await confirmAction({
         title: "Leave this game?",
         text: vsMode
-          ? "You'll leave the match. Your opponent can keep playing without you."
+          ? "You'll leave the match and forfeit this round."
           : "Your progress on this player won't be saved.",
         ok: "Leave",
       });
@@ -1392,9 +1611,15 @@ function setupGiveUp() {
     if (gameOver) return;
 
     if (vsMode) {
+      if (vsOut) return;
+      const racing = vsOpponents().filter((p) => !p.forfeited);
+      const winner = racing.length === 1 ? vsName(racing[0].slot) : null;
       const ok = await confirmAction({
         title: "Forfeit?",
-        text: "Your opponent wins this round and the player is revealed.",
+        text:
+          racing.length > 1
+            ? "You'll sit out the rest of this round. The player is revealed when it ends."
+            : `${winner === "Opponent" ? "Your opponent" : winner} wins this round and the player is revealed.`,
         ok: "Forfeit",
       });
       if (!ok || gameOver) return;
@@ -1550,6 +1775,7 @@ function init() {
   setupOnscreenKeyboard();
   // Prefetch players in background so autocomplete is ready
   fetchPlayers(true);
+  joinFromInviteLink();
 }
 
 init();

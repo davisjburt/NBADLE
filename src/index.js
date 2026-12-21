@@ -104,7 +104,7 @@ async function handleVs(request, env, url, parts) {
         hostId: String(body.player_id || ""),
         target,
       });
-      if (state) return json({ ...state, role: "host" });
+      if (state) return json(state);
     }
     return json({ error: "Could not allocate a room" }, 503);
   }
@@ -140,6 +140,12 @@ async function handleVs(request, env, url, parts) {
   switch (action) {
     case "join":
       return fromRoom(await room.join(playerId));
+
+    case "start":
+      return fromRoom(await room.start(playerId));
+
+    case "leave":
+      return fromRoom(await room.leave(playerId));
 
     case "guess": {
       const players = await loadPlayers(env, url);

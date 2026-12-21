@@ -57,7 +57,7 @@
             <span class="mode-icon"><i data-lucide="users"></i></span>
             <span class="mode-text">
               <span class="mode-label">Versus</span>
-              <span class="mode-desc">Race a friend to the same player</span>
+              <span class="mode-desc">Race up to 3 friends to the same player</span>
             </span>
             <i class="mode-chevron" data-lucide="chevron-right"></i>
           </button>
@@ -101,13 +101,13 @@
           <button class="icon-btn theme-toggle" type="button" aria-label="Light mode" aria-pressed="false" title="Light mode"><i data-lucide="moon"></i></button>
         </div>
         <h2 class="screen-title">Versus</h2>
-        <p class="screen-sub">Same mystery player, unlimited guesses. First to name them wins.</p>
+        <p class="screen-sub">Up to 4 players, same mystery player, unlimited guesses. First to name them wins.</p>
         <div class="mode-grid">
           <button class="mode-card" id="create-game-btn">
             <span class="mode-icon"><i data-lucide="key-round"></i></span>
             <span class="mode-text">
               <span class="mode-label">Create</span>
-              <span class="mode-desc">Host a game and share the PIN</span>
+              <span class="mode-desc">Host a game and invite up to 3 friends</span>
             </span>
             <i class="mode-chevron" data-lucide="chevron-right"></i>
           </button>
@@ -115,7 +115,7 @@
             <span class="mode-icon"><i data-lucide="log-in"></i></span>
             <span class="mode-text">
               <span class="mode-label">Join</span>
-              <span class="mode-desc">Enter your opponent's PIN</span>
+              <span class="mode-desc">Enter a friend's PIN</span>
             </span>
             <i class="mode-chevron" data-lucide="chevron-right"></i>
           </button>
@@ -162,18 +162,23 @@
           </div>
         </div>
 
-        <!-- Step 2: waiting for opponent -->
+        <!-- Step 2: lobby, shared by the host and everyone who joins -->
         <div id="vs-waiting-step" style="display: none">
           <div class="screen-bar">
-            <button class="icon-btn" id="cancel-vs-btn" aria-label="Cancel"><i data-lucide="x"></i></button>
+            <button class="icon-btn" id="cancel-vs-btn" aria-label="Leave lobby"><i data-lucide="x"></i></button>
             <span class="brand brand--sm"><span class="brand-word">NBADLE</span></span>
             <button class="icon-btn theme-toggle" type="button" aria-label="Light mode" aria-pressed="false" title="Light mode"><i data-lucide="moon"></i></button>
           </div>
           <div class="pin-panel">
-            <p class="pin-caption">Share this PIN with your opponent</p>
+            <p class="pin-caption">Share the PIN or send an invite link</p>
             <div class="pin-display" id="vs-pin-display">------</div>
-            <p class="waiting-status"><span class="live-dot"></span><span id="vs-waiting-status">Creating game…</span></p>
-            <button class="btn btn--ghost" id="copy-pin-btn"><i data-lucide="copy"></i> <span>Copy PIN</span></button>
+            <div class="pin-actions">
+              <button class="btn btn--ghost" id="copy-pin-btn"><i data-lucide="copy"></i> <span>Copy PIN</span></button>
+              <button class="btn btn--ghost" id="invite-link-btn"><i data-lucide="link"></i> <span>Invite link</span></button>
+            </div>
+            <ul class="lobby-seats" id="vs-lobby-seats" aria-label="Players"></ul>
+            <p class="waiting-status" aria-live="polite"><span class="live-dot"></span><span id="vs-waiting-status">Creating game…</span></p>
+            <button class="btn btn--primary btn--wide" id="vs-start-btn" style="display: none" disabled>Start game</button>
           </div>
         </div>
       </main>
@@ -235,10 +240,7 @@
             <span class="score-vs">VS</span>
             <span class="score-pin">PIN <strong id="vs-game-pin">------</strong></span>
           </div>
-          <div class="score score--opp">
-            <span class="score-label">Opponent</span>
-            <strong class="score-value" id="vs-opponent-guesses">0</strong>
-          </div>
+          <div class="score-opps" id="vs-opponents"></div>
         </div>
 
         <div id="loading-indicator" class="loading">Loading roster…</div>
@@ -360,7 +362,7 @@
         <ul class="help-extras">
           <li><i data-lucide="lightbulb"></i> <strong>Hint:</strong> a silhouette (Classic) or team logo (Stats).</li>
           <li><i data-lucide="star"></i> <strong>Starters:</strong> only impact players can be the answer.</li>
-          <li><i data-lucide="crosshair"></i> Solo: 8 guesses. Versus: unlimited, first to guess right wins.</li>
+          <li><i data-lucide="crosshair"></i> Solo: 8 guesses. Versus: up to 4 players, unlimited guesses, first to guess right wins.</li>
         </ul>
         <button class="btn btn--primary btn--wide" data-close>Got it</button>
       </div>

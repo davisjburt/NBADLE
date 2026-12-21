@@ -22,15 +22,16 @@ jobs:
 
       - run: pip install -r scripts/requirements.txt
 
-      # If www.nba.com rosters come back incomplete, the script exits non-zero without
-      # touching players.json, so we warn instead of failing the run.
+      # If www.nba.com rosters come back incomplete, the script keeps the existing
+      # roster and averages and only refreshes starter flags (with a warning). It exits
+      # non-zero only if nothing could be updated, so we warn instead of failing the run.
       - name: Fetch players
         id: fetch
         continue-on-error: true
         run: python scripts/refresh_players.py
 
       - if: steps.fetch.outcome == 'failure'
-        run: echo "::warning::Roster fetch failed; kept the existing players.json"
+        run: echo "::warning::Player refresh failed; kept the existing players.json"
 
       - name: Commit if changed
         if: steps.fetch.outcome == 'success'

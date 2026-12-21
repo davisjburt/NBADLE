@@ -1685,28 +1685,37 @@ function setupOnscreenKeyboard() {
   );
 
   // A light tap under the finger, like a native keyboard. Android has the
-  // Vibration API; iOS Safari doesn't, but toggling a native switch checkbox
-  // (iOS 18+) plays the system selection haptic, so a hidden one stands in.
-  // Both only work inside the touch handler that triggered them.
-  let hapticSwitch = null;
+  // Vibration API and taps on touch down. iOS Safari has no Vibration API, but
+  // toggling a native switch checkbox (iOS 18+) plays the system selection
+  // haptic. WebKit only honours that from a user gesture, and touchstart isn't
+  // one there, so iOS taps on touchend instead.
+  const canVibrate = typeof navigator.vibrate === "function";
+
   function hapticTap() {
-    if (typeof navigator.vibrate === "function") {
-      navigator.vibrate(8);
-      return;
-    }
-    if (!hapticSwitch) {
-      hapticSwitch = document.createElement("label");
-      hapticSwitch.setAttribute("aria-hidden", "true");
-      hapticSwitch.style.cssText =
-        "position:fixed;left:-9999px;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none";
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.setAttribute("switch", "");
-      box.tabIndex = -1;
-      hapticSwitch.append(box);
-      document.body.append(hapticSwitch);
-    }
-    hapticSwitch.click();
+    if (canVibrate) navigator.vibrate(8);
+  }
+
+  function iosHapticTap() {
+    const label = document.createElement("label");
+    label.ariaHidden = "true";
+    label.style.display = "none";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.setAttribute("switch", "");
+    label.append(box);
+    document.body.append(label);
+    label.click();
+    label.remove();
+  }
+
+  if (!canVibrate) {
+    keyboard.addEventListener(
+      "touchend",
+      (e) => {
+        if (e.target.closest(".osk-key")) iosHapticTap();
+      },
+      { passive: true },
+    );
   }
 
   function flash(el, haptic = true) {

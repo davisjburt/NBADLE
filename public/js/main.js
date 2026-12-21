@@ -831,7 +831,8 @@ function setupAutocomplete() {
   });
 
   document.addEventListener("click", (e) => {
-    if (!e.target.closest(".input-container")) clearSuggestions();
+    // Taps on the on-screen keyboard are typing, not clicking away
+    if (!e.target.closest(".input-container, .osk")) clearSuggestions();
   });
 }
 
@@ -1669,8 +1670,6 @@ function setupOnscreenKeyboard() {
 
   const keyboard = $("onscreen-keyboard");
   const input = $("player-input");
-  const backspace = $("osk-backspace");
-  const enterBtn = $("osk-enter");
 
   input.removeAttribute("readonly");
   input.setAttribute("inputmode", "none");
@@ -1685,38 +1684,38 @@ function setupOnscreenKeyboard() {
   );
 
   // A light tap under the finger, like a native keyboard. Android has the
-  // Vibration API and taps on touch down. iOS Safari has no Vibration API, but
-  // toggling a native switch checkbox (iOS 18+) plays the system selection
-  // haptic. WebKit only honours that from a user gesture, and touchstart isn't
-  // one there, so iOS taps on touchend instead.
+  // Vibration API and taps on touch down. iOS Safari (and every iOS browser,
+  // all WebKit) has no Vibration API and only plays a haptic when a finger
+  // really taps a native switch; flipping one from script is silent. So on iOS
+  // each key becomes a label wrapping a hidden switch: the browser's own click
+  // after the tap toggles it and plays the haptic. That click must not be
+  // cancelled, so iOS keys don't preventDefault on touchstart.
   const canVibrate = typeof navigator.vibrate === "function";
 
   function hapticTap() {
     if (canVibrate) navigator.vibrate(8);
   }
 
-  function iosHapticTap() {
-    const label = document.createElement("label");
-    label.ariaHidden = "true";
-    label.style.display = "none";
-    const box = document.createElement("input");
-    box.type = "checkbox";
-    box.setAttribute("switch", "");
-    label.append(box);
-    document.body.append(label);
-    label.click();
-    label.remove();
+  if (!canVibrate) {
+    keyboard.querySelectorAll("button.osk-key").forEach((btn) => {
+      const key = document.createElement("label");
+      for (const { name, value } of btn.attributes) key.setAttribute(name, value);
+      key.setAttribute("role", "button");
+      key.append(...btn.childNodes);
+      const sw = document.createElement("input");
+      sw.type = "checkbox";
+      sw.setAttribute("switch", "");
+      sw.hidden = true;
+      sw.tabIndex = -1;
+      key.append(sw);
+      btn.replaceWith(key);
+    });
+    // Keep the caret in the search box after the switch toggles
+    keyboard.addEventListener("change", () => input.focus({ preventScroll: true }));
   }
 
-  if (!canVibrate) {
-    keyboard.addEventListener(
-      "touchend",
-      (e) => {
-        if (e.target.closest(".osk-key")) iosHapticTap();
-      },
-      { passive: true },
-    );
-  }
+  const backspace = $("osk-backspace");
+  const enterBtn = $("osk-enter");
 
   function flash(el, haptic = true) {
     if (!el) return;
@@ -1737,7 +1736,7 @@ function setupOnscreenKeyboard() {
     key.addEventListener(
       "touchstart",
       (e) => {
-        e.preventDefault();
+        if (canVibrate) e.preventDefault();
         pressKey(key.dataset.char);
       },
       { passive: false },
@@ -1758,7 +1757,7 @@ function setupOnscreenKeyboard() {
   backspace.addEventListener(
     "touchstart",
     (e) => {
-      e.preventDefault();
+      if (canVibrate) e.preventDefault();
       doBackspace();
       bsTimer = setTimeout(() => {
         bsInterval = setInterval(() => doBackspace(true), 80);
@@ -1777,7 +1776,7 @@ function setupOnscreenKeyboard() {
   enterBtn.addEventListener(
     "touchstart",
     (e) => {
-      e.preventDefault();
+      if (canVibrate) e.preventDefault();
       flash(enterBtn);
       if (gameOver) return;
       submitCurrent();

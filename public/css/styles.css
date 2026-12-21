@@ -1666,6 +1666,11 @@ body.osk-open {
   font-weight: 700;
   font-size: 1.15rem;
   transition: background 0.06s, transform 0.06s;
+  /* iOS keys are labels and don't block touch defaults (see hapticTap), so stop
+     double-tap zoom, the long-press callout and the grey tap flash here */
+  touch-action: manipulation;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
 }
 .osk-key:active,
 .osk-key.osk-key--pressed {

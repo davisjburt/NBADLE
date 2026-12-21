@@ -13,6 +13,8 @@ import { compareGuess } from "../public/js/compare.js";
 
 const ROOM_TTL_MS = 2 * 60 * 60 * 1000;
 export const MAX_PLAYERS = 4;
+// Every round opens after a countdown, so everyone starts typing together
+const COUNTDOWN_MS = 3000;
 
 const ok = (body) => ({ status: 200, body });
 const err = (status, error) => ({ status, body: { error } });
@@ -20,6 +22,9 @@ const err = (status, error) => ({ status, body: { error } });
 const newPlayer = (id, slot) => ({ id, slot, guesses: 0, forfeited: false, left: false });
 // Still racing for the target this round
 const isActive = (p) => !p.forfeited && !p.left;
+const presentCount = (room) => room.players.filter((p) => !p.left).length;
+// Rounds open at starts_at; rooms from before the countdown have none
+const roundOpen = (room) => Date.now() >= (room.starts_at || 0);
 // The room creator hosts; if they leave mid-game the next seat takes over, so
 // someone can always start the next round.
 const hostSlot = (room) =>
@@ -74,6 +79,9 @@ export class VsRoom extends DurableObject {
         .map((p) => ({ slot: p.slot, guess_count: p.guesses, forfeited: p.forfeited, left: p.left }))
         .sort((a, b) => a.slot - b.slot),
       round_over: room.round_over,
+      // Clients count down to starts_at; server_now lets them ignore clock skew
+      starts_at: room.starts_at || 0,
+      server_now: Date.now(),
       winner: room.winner,
       win_by: room.win_by,
       target_player: room.round_over ? room.target : null,
@@ -196,10 +204,9 @@ export class VsRoom extends DurableObject {
     const player = this.#playerOf(room, playerId);
     if (!player || player.slot !== hostSlot(room)) return err(403, "Only the host can start the game");
     if (room.started) return ok(this.#publicState(room));
-    if (room.players.filter((p) => !p.left).length < 2) {
-      return err(409, "Wait for at least one more player");
-    }
+    if (presentCount(room) < 2) return err(409, "Wait for at least one more player");
     room.started = true;
+    room.starts_at = Date.now() + COUNTDOWN_MS;
     await this.#save(room);
     this.#broadcast(room);
     return ok(this.#publicState(room));
@@ -217,6 +224,7 @@ export class VsRoom extends DurableObject {
     const player = this.#playerOf(room, playerId);
     if (!player || player.left) return err(403, "Not in this room");
     if (!room.started) return err(409, "Game has not started");
+    if (!roundOpen(room)) return err(409, "The round hasn't started yet");
 
     const row = compareGuess(guessPlayer, room.target, room.mode);
     // Guesses made after the round is decided, or after giving up, are still
@@ -238,6 +246,7 @@ export class VsRoom extends DurableObject {
     const room = await this.#load();
     if (!room) return err(404, "Room not found");
     if (!this.#playerOf(room, playerId)) return err(403, "Not in this room");
+    if (!roundOpen(room)) return err(409, "The round hasn't started yet");
     return ok({ id: room.target.id, team: room.target.team, mode: room.mode, round: room.round });
   }
 
@@ -247,6 +256,7 @@ export class VsRoom extends DurableObject {
     const player = this.#playerOf(room, playerId);
     if (!player || player.slot !== hostSlot(room)) return err(403, "Only the host can start a rematch");
     if (!room.round_over) return err(409, "This round is still being played");
+    if (presentCount(room) < 2) return err(409, "Wait for at least one more player");
 
     room.players = room.players.filter((p) => !p.left);
     for (const p of room.players) Object.assign(p, { guesses: 0, forfeited: false });
@@ -256,6 +266,7 @@ export class VsRoom extends DurableObject {
       winner: null,
       win_by: null,
       round: room.round + 1,
+      starts_at: Date.now() + COUNTDOWN_MS,
     });
     await this.#save(room);
     await this.ctx.storage.setAlarm(Date.now() + ROOM_TTL_MS);

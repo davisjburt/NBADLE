@@ -38,6 +38,8 @@ let vsPollingInterval = null;  // fallback while the socket is down
 let vsUpdateChain = Promise.resolve();
 let vsRound = 1;
 let vsRoomStarters = false; // the room's own setting, which joiners didn't choose
+let vsCountdownTimer = null;
+let vsCountingDown = false; // input locked until the round opens for everyone
 
 // Touch detection
 const IS_TOUCH = navigator.maxTouchPoints > 0 || "ontouchstart" in window;
@@ -198,7 +200,9 @@ function setupModals() {
   });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    ["help-modal", "stats-modal"].forEach((id) => closeModal($(id)));
+    ["help-modal", "stats-modal", "win-modal"].forEach((id) => {
+      if ($(id).style.display === "flex") closeModal($(id));
+    });
     if ($("confirm-modal").style.display === "flex") $("confirm-cancel").click();
   });
 }
@@ -236,6 +240,7 @@ function resetRound() {
   $("player-input").value = "";
   clearSuggestions();
   renderProgress();
+  hidePostGameBar();
 }
 
 function renderProgress() {
@@ -397,7 +402,7 @@ async function processGuess(guess) {
 // Versus guesses are scored by the server, which alone knows the target.
 let vsGuessInFlight = false;
 async function processVsGuess(guess) {
-  if (vsGuessInFlight || !vsPin) return;
+  if (vsGuessInFlight || !vsPin || vsCountingDown) return;
   vsGuessInFlight = true;
   try {
     const res = await fetch("/api/vs/guess", {
@@ -535,12 +540,12 @@ function showResult() {
     // The host starts the rematch; everyone else's game restarts automatically
     const isHost = vsSlot === vsHostSlot;
     rematchBtn.style.display = isHost ? "" : "none";
-    rematchBtn.disabled = false;
     rematchBtn.textContent = "Play Again";
     playAgainBtn.textContent = "Leave";
     playAgainBtn.className = "btn btn--ghost";
     if (!isHost) sub.textContent += " A new round starts when the host taps Play Again.";
     shareBtn.style.display = "none";
+    updateRematchControls();
     $("result-stats").innerHTML = "";
   } else {
     won = soloOutcome === "won";
@@ -580,7 +585,67 @@ function showResult() {
   }
 
   renderResultGrid();
+  showPostGameBar();
   openModal($("win-modal"));
+}
+
+// ── Post-game bar ──────────────────────────────────────────────
+// Once the result modal is closed the board stays up, and this bar (in the
+// search box's place) offers the modal's actions. Its buttons press the
+// modal's own buttons, so each action lives in one place.
+function showPostGameBar() {
+  $("post-game-bar").style.display = "";
+  document.querySelector(".input-container").style.display = "none";
+  $("give-up-button").style.display = "none";
+  hideOsk(); // nothing to type until the next round, which brings it back
+  renderProgress(); // drops "Unlimited guesses" now the round is over
+  syncPostGameBar();
+}
+
+function hidePostGameBar() {
+  $("post-game-bar").style.display = "none";
+  document.querySelector(".input-container").style.display = "";
+  $("give-up-button").style.display = "";
+}
+
+function syncPostGameBar() {
+  const primary = $("pg-primary");
+  $("pg-leave").style.display = vsMode ? "" : "none";
+  $("pg-share").style.display = vsMode ? "none" : $("share-btn").style.display;
+  if (vsMode) {
+    const rematch = $("vs-rematch-btn");
+    const isHost = rematch.style.display !== "none";
+    primary.style.display = isHost ? "" : "none";
+    primary.textContent = rematch.textContent;
+    primary.disabled = rematch.disabled;
+  } else {
+    primary.style.display = "";
+    primary.textContent = "New Game";
+    primary.disabled = false;
+  }
+}
+
+function setupPostGameBar() {
+  $("pg-result").addEventListener("click", () => openModal($("win-modal")));
+  $("pg-share").addEventListener("click", () => $("share-btn").click());
+  $("pg-leave").addEventListener("click", () => $("play-again-btn").click());
+  $("pg-primary").addEventListener("click", () =>
+    (vsMode ? $("vs-rematch-btn") : $("play-again-btn")).click(),
+  );
+  $("win-close").addEventListener("click", () => closeModal($("win-modal")));
+}
+
+// Play Again needs someone to play against. Players can join between rounds,
+// so this follows the room live while the result is up.
+function updateRematchControls() {
+  if (!vsMode) return;
+  const btn = $("vs-rematch-btn");
+  if (btn.textContent !== "Starting…") {
+    const enough = vsPlayers.filter((p) => !p.left).length >= 2;
+    btn.disabled = !enough;
+    btn.textContent = enough ? "Play Again" : "Waiting for players";
+  }
+  syncPostGameBar();
 }
 
 function renderResultGrid() {
@@ -850,6 +915,7 @@ function setupHintButton() {
 
   btn.addEventListener("click", async () => {
     if (!targetPlayer && !vsMode) return;
+    if (vsCountingDown) return;
     const round = vsRound;
     if (!targetImages) await loadTargetImages();
     if (vsMode && round !== vsRound) return; // a rematch started while loading
@@ -1128,6 +1194,7 @@ async function postVs(action, payload) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(data.error || "Request failed"), { data });
+  data.received_at = performance.now();
   return data;
 }
 
@@ -1332,6 +1399,12 @@ async function joinVsGame() {
 async function startVsGame(state) {
   vsMode = true;
   vsRoomStarters = !!state.starters_only;
+  // Time left until the server opens the round, measured from when this
+  // state arrived (server_now cancels out any difference between clocks)
+  const opensIn =
+    (state.starts_at || 0) -
+    (state.server_now || 0) -
+    (performance.now() - (state.received_at ?? performance.now()));
   vsWinner = null;
   vsWinBy = null;
   vsOut = false;
@@ -1350,6 +1423,7 @@ async function startVsGame(state) {
   showScreen("game-screen");
   enterVsGameUi();
   showOsk();
+  if (!state.round_over) startVsCountdown(opensIn);
 
   // Any player can be guessed in versus, regardless of the solo starters toggle
   try {
@@ -1373,6 +1447,7 @@ async function applyVsState(state) {
   const me = vsPlayers.find((p) => p.slot === vsSlot);
   guessCount = Math.max(guessCount, me?.guess_count || 0);
   renderScoreboard();
+  if (gameOver) updateRematchControls();
 
   // Gave up while others are still racing: sit out until the round ends
   if (me?.forfeited && !state.round_over && !vsOut && !gameOver) {
@@ -1395,6 +1470,52 @@ async function applyVsState(state) {
     // Let our own winning row finish revealing before the result appears
     setTimeout(showResult, state.row?.correct ? revealDelay(true) : 300);
   }
+}
+
+// ── VS countdown ───────────────────────────────────────────────
+// Each round opens 3s after the host starts it. Everyone counts down to the
+// same server moment, and the server refuses guesses and hints before it.
+function setVsLocked(locked) {
+  vsCountingDown = locked;
+  $("player-input").disabled = locked || gameOver || vsOut;
+  $("give-up-button").disabled = locked;
+  const hint = $("hint-button");
+  if (!document.querySelector(".hint-panel").classList.contains("is-revealed")) hint.disabled = locked;
+}
+
+function startVsCountdown(ms) {
+  stopVsCountdown();
+  if (!(ms > 0)) return;
+  const overlay = $("vs-countdown");
+  const num = $("vs-countdown-num");
+  const end = performance.now() + ms;
+  setVsLocked(true);
+  overlay.style.display = "";
+  const tick = () => {
+    const left = end - performance.now();
+    if (left <= 0) {
+      stopVsCountdown();
+      if (!SHOW_OSK) $("player-input").focus();
+      return;
+    }
+    const secs = String(Math.ceil(left / 1000));
+    if (num.textContent !== secs) {
+      num.textContent = secs;
+      // Restart the pop animation for each new number
+      num.style.animation = "none";
+      void num.offsetWidth;
+      num.style.animation = "";
+    }
+    vsCountdownTimer = setTimeout(tick, Math.min(left, left % 1000 || 1000));
+  };
+  tick();
+}
+
+function stopVsCountdown() {
+  clearTimeout(vsCountdownTimer);
+  vsCountdownTimer = null;
+  $("vs-countdown").style.display = "none";
+  if (vsCountingDown) setVsLocked(false);
 }
 
 // ── VS live updates ────────────────────────────────────────────
@@ -1492,6 +1613,7 @@ async function pollVsStatus() {
 // Updates can arrive from the socket, a poll, or our own requests; apply them
 // one at a time so a slow startVsGame can't interleave with the next update.
 function queueVsUpdate(data) {
+  data.received_at ??= performance.now();
   vsUpdateChain = vsUpdateChain.then(() => handleVsUpdate(data)).catch(() => {});
   return vsUpdateChain;
 }
@@ -1532,9 +1654,10 @@ function setupVsRematch() {
     try {
       // The same state also arrives over the socket; the queue applies it once
       await queueVsUpdate(await postVs("rematch"));
-    } catch (_) {
-      btn.disabled = false;
+    } catch (err) {
       btn.textContent = "Play Again";
+      updateRematchControls();
+      if (err.data?.error) toast(err.data.error);
     }
   });
 }
@@ -1542,6 +1665,7 @@ function setupVsRematch() {
 // ── VS state reset ─────────────────────────────────────────────
 function resetVsState() {
   leaveVsRoom();
+  stopVsCountdown();
   vsMode = false;
   vsPin = null;
   vsSlot = null;
@@ -1835,6 +1959,7 @@ function init() {
   setupVersusCreate();
   setupVersusJoin();
   setupVsRematch();
+  setupPostGameBar();
   setupBackButton();
   setupPlayAgain();
   setupGiveUp();

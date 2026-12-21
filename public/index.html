@@ -246,6 +246,12 @@
 
         <div id="loading-indicator" class="loading">Loading roster…</div>
 
+        <!-- Versus: everyone's round opens together after this -->
+        <div id="vs-countdown" class="countdown" style="display: none" aria-live="assertive">
+          <span class="countdown-label">Get ready</span>
+          <span class="countdown-num" id="vs-countdown-num">3</span>
+        </div>
+
         <section class="play-area">
           <div class="search-col">
             <div class="input-container">
@@ -263,6 +269,13 @@
                 aria-label="Player name"
               />
               <div id="autocomplete-list" class="autocomplete" role="listbox"></div>
+            </div>
+            <!-- Replaces the search box once the round is over -->
+            <div id="post-game-bar" class="post-game" style="display: none">
+              <button class="btn btn--ghost" id="pg-result"><i data-lucide="trophy"></i> <span>Result</span></button>
+              <button class="btn btn--ghost" id="pg-share"><i data-lucide="share-2"></i> <span>Share</span></button>
+              <button class="btn btn--ghost" id="pg-leave"><i data-lucide="log-out"></i> <span>Leave</span></button>
+              <button class="btn btn--primary" id="pg-primary">New Game</button>
             </div>
             <div class="guess-meta">
               <div id="guess-pips" class="pips" aria-label="Guesses used"></div>
@@ -301,6 +314,7 @@
     <!-- Result modal -->
     <div id="win-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="win-title">
       <div class="modal result-modal">
+        <button class="icon-btn modal-close" id="win-close" aria-label="Close and see the board"><i data-lucide="x"></i></button>
         <p class="result-kicker" id="win-kicker"></p>
         <h2 id="win-title" class="result-title">You got it!</h2>
         <div class="result-player">

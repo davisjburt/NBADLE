@@ -769,8 +769,26 @@ function clearSuggestions() {
   suggestions = [];
   activeIndex = -1;
   $("autocomplete-list").innerHTML = "";
+  showNoMatch(false);
   $("player-input").setAttribute("aria-expanded", "false");
   $("player-input").removeAttribute("aria-activedescendant");
+}
+
+// The line lives in its own status region, outside the listbox, so it is
+// announced but can't be picked. Left alone while shown, so it isn't re-read.
+function showNoMatch(show) {
+  const region = $("no-match");
+  if (!show) {
+    region.replaceChildren();
+  } else if (!region.firstChild) {
+    const box = document.createElement("div");
+    box.className = "autocomplete";
+    const line = document.createElement("div");
+    line.className = "ac-item ac-empty";
+    line.textContent = "No players match";
+    box.append(line);
+    region.append(box);
+  }
 }
 
 function setActive(index) {
@@ -850,6 +868,8 @@ function renderSuggestions() {
     if (activeIndex < 0 && !guessed) activeIndex = i;
   });
 
+  // An empty roster means it hasn't loaded, not that nothing matches
+  showNoMatch(!vsMode && players.length > 0 && !suggestions.length);
   input.setAttribute("aria-expanded", suggestions.length ? "true" : "false");
   setActive(activeIndex);
 }

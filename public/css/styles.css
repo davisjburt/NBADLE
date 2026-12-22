@@ -880,6 +880,12 @@ svg.lucide {
 .ac-item.is-guessed .ac-team::after {
   content: " · guessed";
 }
+.ac-item.ac-empty {
+  color: var(--muted);
+  background: none;
+  cursor: default;
+  user-select: none;
+}
 
 .guess-meta {
   display: flex;

@@ -783,6 +783,8 @@ function showNoMatch(show) {
   } else if (!region.firstChild) {
     const box = document.createElement("div");
     box.className = "autocomplete";
+    // Keeps focus in the input, as the suggestion rows do
+    box.addEventListener("mousedown", (e) => e.preventDefault());
     const line = document.createElement("div");
     line.className = "ac-item ac-empty";
     line.textContent = "No players match";

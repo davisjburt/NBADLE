@@ -4,9 +4,11 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
+    "test": "node scripts/test.js",
     "deploy": "wrangler deploy"
   },
   "devDependencies": {
+    "playwright-core": "^1.66.1",
     "wrangler": "^4.140.0"
   }
 }

@@ -14,6 +14,15 @@ npm install
 npm run dev        # http://localhost:8787
 ```
 
+## Test
+
+```bash
+npm test             # plays solo in Chrome at phone and desktop size, about 15 seconds
+npm test -- search   # only the tests with "search" in their name (also: solo, layout, data)
+```
+
+Needs Google Chrome, or `CHROME_PATH` with another Chromium. Versus and the Worker are not covered.
+
 ## Deploy
 
 ```bash
